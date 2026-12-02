@@ -8,6 +8,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use x25519_dalek::PublicKey as DalekPublic;
 use x25519_dalek::StaticSecret as DalekSecret;
@@ -71,9 +72,10 @@ impl std::fmt::Debug for StaticSecret {
 
 impl StaticSecret {
     pub fn generate() -> Self {
-        let rng = OsRng;
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
         Self {
-            inner: DalekSecret::random_from_rng(rng),
+            inner: DalekSecret::from(bytes),
         }
     }
 
@@ -291,7 +293,7 @@ impl Session {
         let ct = self
             .cipher(&self.send_key)?
             .encrypt(
-                Nonce::from_slice(&nonce_for(n)),
+                &Nonce::from(nonce_for(n)),
                 Payload {
                     msg: plaintext,
                     aad: &header,
@@ -320,7 +322,7 @@ impl Session {
         let plaintext = self
             .cipher(&self.recv_key)?
             .decrypt(
-                Nonce::from_slice(&nonce_for(header.n)),
+                &Nonce::from(nonce_for(header.n)),
                 Payload {
                     msg: ct,
                     aad: &frame[..header_len],

@@ -40,6 +40,9 @@ pub struct AppState {
     stun_local_ports: std::sync::Arc<Vec<u16>>,
     dcr_secret: std::sync::Arc<[u8; 32]>,
     short_codes: std::sync::Arc<std::sync::Mutex<crate::shortcode::ShortCodes>>,
+    hooks: std::sync::Arc<std::sync::Mutex<crate::hook::WebhookRegistry>>,
+    hook_challenges: std::sync::Arc<std::sync::Mutex<crate::hook::HookChallenges>>,
+    hook_max_body_bytes: usize,
 }
 
 impl std::fmt::Debug for AppState {
@@ -82,6 +85,9 @@ impl AppState {
             stun_local_ports: std::sync::Arc::new(Vec::new()),
             dcr_secret: std::sync::Arc::new(dcr_secret),
             short_codes: Default::default(),
+            hooks: Default::default(),
+            hook_challenges: Default::default(),
+            hook_max_body_bytes: crate::hook::MAX_WEBHOOK_BODY_BYTES,
         }
     }
 
@@ -341,6 +347,76 @@ impl AppState {
     pub(crate) fn cancel_http(&self, id: u64) {
         self.inbox_lock().cancel_http_req(id);
     }
+
+    pub fn with_hook_max_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.hook_max_body_bytes = max_bytes;
+        self
+    }
+
+    pub(crate) fn hook_max_body_bytes(&self) -> usize {
+        self.hook_max_body_bytes
+    }
+
+    pub fn register_hook(
+        &self,
+        token: impl Into<String>,
+        host_id: impl Into<String>,
+        secret: impl Into<Vec<u8>>,
+    ) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .register(token, host_id, secret);
+    }
+
+    pub fn unregister_hook(&self, token: &str) -> bool {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unregister(token)
+    }
+
+    pub fn sync_hooks_for_host(
+        &self,
+        host_id: &str,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> (usize, usize) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sync_for_host(host_id, entries)
+    }
+
+    pub(crate) fn hook_challenges(&self) -> std::sync::MutexGuard<'_, crate::hook::HookChallenges> {
+        self.hook_challenges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn lookup_hook(&self, token: &str) -> Option<crate::hook::WebhookBinding> {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lookup(token)
+            .cloned()
+    }
+
+    pub(crate) fn dispatch_hook(
+        &self,
+        host: &str,
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: String,
+    ) -> Result<
+        (u64, tokio::sync::oneshot::Receiver<inbox::ProxiedHttpRes>),
+        inbox::HttpDispatchError,
+    > {
+        self.inbox_lock().send_hook_req(host, path, headers, body)
+    }
+
+    pub fn pending_http_count(&self) -> usize {
+        self.inbox_lock().pending_http_count()
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -351,6 +427,7 @@ pub fn router(state: AppState) -> Router {
         .route("/data", get(data::ws))
         .merge(crate::bot::router())
         .merge(crate::shortcode::router())
+        .merge(crate::hook::host_hooks_router())
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -362,6 +439,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/ready", get(ready))
         .route("/drain", post(drain))
+        .merge(crate::routes::hook_router())
         .merge(protected)
         .with_state(state)
 }

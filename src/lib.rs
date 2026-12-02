@@ -3,6 +3,7 @@ pub mod bot;
 mod control;
 mod data;
 mod handshake;
+pub mod hook;
 mod inbox;
 mod limits;
 mod ops;

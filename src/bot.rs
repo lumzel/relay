@@ -34,7 +34,7 @@ const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
 const MAX_RES_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
-const BOT_SCOPES_SUPPORTED: &[&str] = &[
+const MCP_SCOPES_SUPPORTED: &[&str] = &[
     "sessions",
     "files",
     "new_session",
@@ -331,7 +331,7 @@ async fn handle_oauth_register(
 
     let client_name: String = val["client_name"]
         .as_str()
-        .unwrap_or("Bot Client")
+        .unwrap_or("MCP Client")
         .chars()
         .take(256)
         .collect();
@@ -632,7 +632,7 @@ async fn handle_well_known(
             Json(json!({
                 "resource": format!("{base}/mcp"),
                 "authorization_servers": [base],
-                "scopes_supported": BOT_SCOPES_SUPPORTED,
+                "scopes_supported": MCP_SCOPES_SUPPORTED,
                 "bearer_methods_supported": ["header"]
             }))
             .into_response()
@@ -646,7 +646,7 @@ async fn handle_well_known(
                 "registration_endpoint": format!("{base}/oauth/register"),
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
-                "scopes_supported": BOT_SCOPES_SUPPORTED,
+                "scopes_supported": MCP_SCOPES_SUPPORTED,
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"]
             }))
@@ -1086,7 +1086,7 @@ fn render_authorize_template(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Authorize Bot - Lumzel</title>
+<title>Authorize MCP Client - Lumzel</title>
 <style nonce="{nonce}">
 body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #0f172a; }}
 .card {{ background: #fff; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); max-width: 420px; width: 100%; text-align: center; }}
@@ -1098,7 +1098,7 @@ h1 {{ font-size: 1.25rem; margin-bottom: 1rem; }}
 </head>
 <body>
 <div class="card">
-<h1>授权 Bot 连接</h1>
+<h1>授权 MCP 接入</h1>
 <p class="tip">来自 Host: <strong>{esc_host_name}</strong></p>
 <p class="tip">请在您的 Mac 或手机上核对并确认校验码：</p>
 <div class="code" id="user-code">{esc_user_code}</div>

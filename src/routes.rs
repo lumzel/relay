@@ -489,3 +489,9 @@ impl RouteTable {
         slots[side.other().index()]
     }
 }
+
+/// Mounts the stateless Webhook HTTP routes (`POST /hook/{token}`).
+// lumzel:bots#relay-hook
+pub fn hook_router() -> axum::Router<crate::ops::AppState> {
+    crate::hook::router()
+}

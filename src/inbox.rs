@@ -211,6 +211,55 @@ impl InboxRegistry {
         Ok((id, rx))
     }
 
+    /// Dispatches a stateless Webhook request to an online Host immediately.
+    /// Never buffers or queues requests when the Host is offline (`HttpDispatchError::Offline`).
+    // lumzel:bots#relay-hook
+    pub(crate) fn send_hook_req(
+        &mut self,
+        host: &str,
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<ProxiedHttpRes>), HttpDispatchError> {
+        let Some(entry) = self.hosts.get_mut(host) else {
+            return Err(HttpDispatchError::Offline);
+        };
+        if entry.pending_http.len() >= MAX_PENDING_HTTP_PER_HOST {
+            return Err(HttpDispatchError::Busy);
+        }
+        self.next_http_id = self.next_http_id.saturating_add(1);
+        let id = self.next_http_id;
+
+        let payload = json!({
+            "t": "http",
+            "id": id,
+            "method": "POST",
+            "path": path,
+            "query": "",
+            "headers": headers,
+            "body": body,
+        })
+        .to_string();
+
+        match entry.tx.try_send(payload) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => return Err(HttpDispatchError::Busy),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(HttpDispatchError::Offline);
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        entry.pending_http.insert(id, tx);
+        self.http_host.insert(id, host.to_owned());
+
+        Ok((id, rx))
+    }
+
+    pub(crate) fn pending_http_count(&self) -> usize {
+        self.http_host.len()
+    }
+
     pub(crate) fn resolve_http_res(&mut self, host: &str, res: ProxiedHttpRes) {
         let Some(entry) = self.hosts.get_mut(host) else {
             return;
@@ -476,42 +525,82 @@ async fn run_inbox(mut socket: WebSocket, state: AppState, ip_permit: SharedIpPe
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                            if val.get("t").and_then(Value::as_str) == Some("http_res") {
-                                if let (Some(id), Some(status_u64)) = (
-                                    val.get("id").and_then(Value::as_u64),
-                                    val.get("status").and_then(Value::as_u64),
-                                ) {
-                                    let Ok(status) = u16::try_from(status_u64) else {
-                                        continue;
-                                    };
-                                    if !(100..=599).contains(&status) {
-                                        continue;
-                                    }
-                                    let mut headers = HashMap::new();
-                                    if let Some(obj) = val.get("headers").and_then(Value::as_object) {
-                                        for (k, v) in obj.iter().take(MAX_RES_HEADERS) {
-                                            if let Some(s) = v.as_str() {
-                                                headers.insert(k.to_ascii_lowercase(), s.to_owned());
+                            match val.get("t").and_then(Value::as_str) {
+                                Some("http_res") => {
+                                    if let (Some(id), Some(status_u64)) = (
+                                        val.get("id").and_then(Value::as_u64),
+                                        val.get("status").and_then(Value::as_u64),
+                                    ) {
+                                        let Ok(status) = u16::try_from(status_u64) else {
+                                            continue;
+                                        };
+                                        if !(100..=599).contains(&status) {
+                                            continue;
+                                        }
+                                        let mut headers = HashMap::new();
+                                        if let Some(obj) = val.get("headers").and_then(Value::as_object) {
+                                            for (k, v) in obj.iter().take(MAX_RES_HEADERS) {
+                                                if let Some(s) = v.as_str() {
+                                                    headers.insert(k.to_ascii_lowercase(), s.to_owned());
+                                                }
                                             }
                                         }
+                                        let body = val
+                                            .get("body")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if body.len() > MAX_HOST_WS_MSG {
+                                            continue;
+                                        }
+                                        state.inbox_lock().resolve_http_res(
+                                            &registered_host,
+                                            ProxiedHttpRes {
+                                                id,
+                                                status,
+                                                headers,
+                                                body: body.to_owned(),
+                                            },
+                                        );
                                     }
-                                    let body = val
-                                        .get("body")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    if body.len() > MAX_HOST_WS_MSG {
-                                        continue;
-                                    }
-                                    state.inbox_lock().resolve_http_res(
-                                        &registered_host,
-                                        ProxiedHttpRes {
-                                            id,
-                                            status,
-                                            headers,
-                                            body: body.to_owned(),
-                                        },
-                                    );
                                 }
+                                Some("hook_sync") => {
+                                    if let Some(arr) = val.get("hooks").and_then(Value::as_array) {
+                                        let entries = arr
+                                            .iter()
+                                            .filter_map(|item| {
+                                                let token = item.get("token")?.as_str()?.to_owned();
+                                                let secret = item.get("secret")?.as_str()?.as_bytes().to_vec();
+                                                Some((token, secret))
+                                            })
+                                            .collect();
+                                        state.sync_hooks_for_host(&registered_host, entries);
+                                    }
+                                }
+                                Some("hook_register") => {
+                                    if let (Some(token), Some(secret)) = (
+                                        val.get("token").and_then(Value::as_str),
+                                        val.get("secret").and_then(Value::as_str),
+                                    ) {
+                                        if !token.trim().is_empty() && !secret.is_empty() {
+                                            state.register_hook(
+                                                token.trim(),
+                                                registered_host.clone(),
+                                                secret.as_bytes().to_vec(),
+                                            );
+                                        }
+                                    }
+                                }
+                                Some("hook_unregister") => {
+                                    if let Some(token) = val.get("token").and_then(Value::as_str) {
+                                        if state
+                                            .lookup_hook(token)
+                                            .is_some_and(|b| b.host_id == registered_host)
+                                        {
+                                            state.unregister_hook(token);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
